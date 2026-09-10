@@ -3,11 +3,13 @@ const path = require('path');
 const pdfParse = require('pdf-parse');
 const axios = require('axios');
 const CONFIG = require('./config');
+const { chunkDocument, groupByTokens, estimateTokens } = require('./chunking');
 
 class BatchSummarizer {
   constructor() {
     this.startTime = null;
     this.logFile = './processing.log';
+    this.semanticUnavailable = false;
   }
 
   // Simple logging function
@@ -33,19 +35,27 @@ class BatchSummarizer {
     }
   }
 
-  async extractTextFromDocument(filePath) {
+  // Returns the text of each page (TXT files are split on form feeds, which usually gives a single page)
+  async extractPagesFromDocument(filePath) {
     try {
       const fileExtension = path.extname(filePath).toLowerCase();
-      
+
       if (fileExtension === '.pdf') {
-        // Extract text from PDF using pdf-parse
+        // Extract text from PDF using pdf-parse, collecting each page separately
         const dataBuffer = await fs.readFile(filePath);
-        const data = await pdfParse(dataBuffer);
-        return data.text;
+        const pages = [];
+        await pdfParse(dataBuffer, {
+          pagerender: async (pageData) => {
+            const text = await this.renderPdfPage(pageData);
+            pages.push(text);
+            return text;
+          }
+        });
+        return pages;
       } else if (fileExtension === '.txt') {
         // Extract text from TXT file using simple file reading
         const text = await fs.readFile(filePath, 'utf8');
-        return text;
+        return text.split('\f');
       } else {
         throw new Error(`Unsupported file type: ${fileExtension}`);
       }
@@ -55,52 +65,38 @@ class BatchSummarizer {
     }
   }
 
-  // Split text into chunks based on token count estimation
-  splitTextIntoChunks(text, maxTokensPerChunk = CONFIG.chunking.maxTokensPerChunk) {
-    // Rough estimation: 1 token ≈ 4 characters for English text
-    const maxCharsPerChunk = maxTokensPerChunk * 4;
-    
-    if (text.length <= maxCharsPerChunk) {
-      return [text];
+  // Same layout as pdf-parse's default page renderer: a line break whenever the vertical position changes
+  async renderPdfPage(pageData) {
+    const textContent = await pageData.getTextContent({ normalizeWhitespace: false, disableCombineTextItems: false });
+    let lastY;
+    let text = '';
+    for (const item of textContent.items) {
+      text += (lastY === item.transform[5] || !lastY) ? item.str : '\n' + item.str;
+      lastY = item.transform[5];
     }
-
-    const chunks = [];
-    let currentChunk = '';
-    const sentences = text.split(/(?<=[.!?])\s+/);
-    
-    for (const sentence of sentences) {
-      if ((currentChunk + sentence).length > maxCharsPerChunk && currentChunk.length > 0) {
-        chunks.push(currentChunk.trim());
-        currentChunk = sentence;
-      } else {
-        currentChunk += (currentChunk ? ' ' : '') + sentence;
-      }
-    }
-    
-    if (currentChunk.trim()) {
-      chunks.push(currentChunk.trim());
-    }
-    
-    return chunks;
+    return text;
   }
 
-  async generateSummary(text, isChunkSummary = false) {
-    try {
-      const maxLength = isChunkSummary ? 
-        CONFIG.chunking.maxChunkSummaryLength : // Shorter summaries for chunks
-        CONFIG.maxSummaryLength;
-      
-      const promptTemplate = isChunkSummary ? 
-        CONFIG.prompts.chunkSummary : 
-        CONFIG.prompts.documentSummary;
-      
-      const prompt = promptTemplate(maxLength).replace('{text}', text);
+  // Fills a prompt template (a replacer function keeps "$&"-style sequences in the document text from being expanded)
+  buildPrompt(promptTemplate, maxLength, text) {
+    return promptTemplate(maxLength).replace('{text}', () => text);
+  }
 
+  // Tokens of text that fit in one request: the context window minus the prompt instructions and room for the answer
+  textBudget(promptTemplate, maxLength) {
+    const { charsPerToken } = CONFIG.chunking;
+    const instructionTokens = estimateTokens(this.buildPrompt(promptTemplate, maxLength, ''), charsPerToken);
+    const answerTokens = Math.ceil((2 * maxLength) / charsPerToken); // models often overshoot the requested length
+    return CONFIG.contextWindow - instructionTokens - answerTokens;
+  }
+
+  async callOllama(prompt) {
+    try {
       const response = await axios.post(CONFIG.ollamaUrl, {
         model: CONFIG.model,
         prompt: prompt,
         stream: false,
-        options: CONFIG.modelOptions
+        options: { ...CONFIG.modelOptions, num_ctx: CONFIG.contextWindow }
       }, {
         timeout: CONFIG.timeout,
         headers: {
@@ -108,18 +104,18 @@ class BatchSummarizer {
         }
       });
 
-      if (response.data && response.data.response) {
-        let summary = response.data.response.trim();
-        
-        // Post-process to remove any remaining lists or bullet points
-        if (!isChunkSummary) {
-          summary = this.cleanSummaryFormat(summary);
-        }
-        
-        return summary;
-      } else {
+      if (!response.data || !response.data.response) {
         throw new Error('Invalid response from Ollama API');
       }
+
+      // Ollama silently drops the start of prompts longer than num_ctx: far fewer evaluated tokens than expected gives it away
+      const expectedTokens = estimateTokens(prompt, CONFIG.chunking.charsPerToken);
+      const evaluatedTokens = response.data.prompt_eval_count;
+      if (evaluatedTokens > 32 && evaluatedTokens < expectedTokens / 2) {
+        this.log(`⚠️  Ollama only read ${evaluatedTokens} of ~${expectedTokens} prompt tokens - the input was probably truncated. Increase contextWindow or lower chunking.charsPerToken`);
+      }
+
+      return response.data.response.trim();
     } catch (error) {
       if (error.code === 'ECONNREFUSED') {
         throw new Error('Ollama is not running. Please start Ollama first.');
@@ -129,6 +125,21 @@ class BatchSummarizer {
       }
       throw new Error(`API Error: ${error.message}`);
     }
+  }
+
+  async generateSummary(text, isChunkSummary = false) {
+    const maxLength = isChunkSummary ?
+      CONFIG.chunking.maxChunkSummaryLength : // Shorter summaries for chunks
+      CONFIG.maxSummaryLength;
+
+    const promptTemplate = isChunkSummary ?
+      CONFIG.prompts.chunkSummary :
+      CONFIG.prompts.documentSummary;
+
+    const summary = await this.callOllama(this.buildPrompt(promptTemplate, maxLength, text));
+
+    // Post-process to remove any remaining lists or bullet points
+    return isChunkSummary ? summary : this.cleanSummaryFormat(summary);
   }
 
   // Clean summary format to remove lists and bullet points
@@ -170,65 +181,99 @@ class BatchSummarizer {
     return paragraphs.join('\n\n');
   }
 
-  async generateChunkedSummary(text, filename) {
-    // Check if chunking is enabled and if text needs chunking
-    const needsChunking = CONFIG.chunking.enabled && text.length > CONFIG.chunking.chunkSizeThreshold;
-    
-    if (!needsChunking) {
-      this.log(`📄 Document size: ${text.length} characters - processing as single chunk`);
+  async generateChunkedSummary(pages, filename) {
+    const text = pages.join('\n\n');
+    const documentTokens = estimateTokens(text, CONFIG.chunking.charsPerToken);
+
+    // Documents that fit in the context window are summarized in a single pass
+    const needsChunking = documentTokens > this.textBudget(CONFIG.prompts.documentSummary, CONFIG.maxSummaryLength);
+
+    if (!needsChunking || !CONFIG.chunking.enabled) {
+      if (needsChunking) {
+        this.log(`⚠️  ${filename} exceeds the context window and chunking is disabled - Ollama will truncate it`);
+      }
+      this.log(`📄 Document size: ${text.length} characters (~${documentTokens} tokens) - processing as single chunk`);
       return await this.generateSummary(text);
     }
 
-    this.log(`📄 Document size: ${text.length} characters - splitting into chunks`);
-    
+    this.log(`📄 Document size: ${text.length} characters (~${documentTokens} tokens) - splitting into chunks`);
+
     // Split text into chunks
-    const chunks = this.splitTextIntoChunks(text);
-    this.log(`📋 Split into ${chunks.length} chunks`);
-    
+    const chunks = await this.splitIntoChunks(pages, filename);
+    const averageTokens = Math.round(chunks.reduce((sum, chunk) => sum + chunk.tokens, 0) / chunks.length);
+    const cuts = {};
+    chunks.slice(0, -1).forEach(chunk => { cuts[chunk.endsAt] = (cuts[chunk.endsAt] || 0) + 1; });
+    const cutList = Object.entries(cuts).map(([boundary, count]) => `${count} ${boundary}`).join(', ');
+    this.log(`📋 Split into ${chunks.length} chunks (~${averageTokens} tokens each${cutList ? `; cut at: ${cutList}` : ''})`);
+
     // Generate summaries for each chunk
     const chunkSummaries = [];
     for (let i = 0; i < chunks.length; i++) {
-      this.log(`📝 Summarizing chunk ${i + 1}/${chunks.length} (${chunks[i].length} characters)...`);
-      const chunkSummary = await this.generateSummary(chunks[i], true);
+      this.log(`📝 Summarizing chunk ${i + 1}/${chunks.length} (${chunks[i].text.length} characters)...`);
+      const chunkSummary = await this.generateSummary(chunks[i].text, true);
       chunkSummaries.push(chunkSummary); // Don't add "Chunk X:" prefix
     }
-    
-    // Combine chunk summaries and generate final summary
-    this.log(`🔄 Generating final summary from ${chunks.length} chunk summaries...`);
-    const combinedSummaries = chunkSummaries.join('\n\n');
-    
-    // Use configurable prompt for the final summary
-    const finalSummaryPrompt = CONFIG.prompts.finalSummary(CONFIG.maxSummaryLength).replace('{text}', combinedSummaries);
+
+    return await this.combineSummaries(chunkSummaries);
+  }
+
+  // Tokens per chunk: the configured size, capped by what fits in the context window
+  chunkBudget() {
+    const { maxTokensPerChunk, maxChunkSummaryLength } = CONFIG.chunking;
+    return Math.min(maxTokensPerChunk, this.textBudget(CONFIG.prompts.chunkSummary, maxChunkSummaryLength));
+  }
+
+  // Splits pages with the configured strategy; semantic chunking falls back to structure-based if embeddings fail
+  async splitIntoChunks(pages, filename) {
+    const { strategy, overlap, minChunkFill, charsPerToken, headingPatterns, semantic = {} } = CONFIG.chunking;
+    const options = {
+      strategy: strategy === 'semantic' && this.semanticUnavailable ? 'structure' : strategy,
+      maxTokens: this.chunkBudget(),
+      overlap,
+      minFill: minChunkFill,
+      charsPerToken,
+      headingPatterns,
+      semantic: {
+        url: new URL('/api/embed', CONFIG.ollamaUrl).href,
+        model: semantic.embeddingModel,
+        windowSize: semantic.windowSize,
+        timeout: CONFIG.timeout
+      }
+    };
 
     try {
-      const response = await axios.post(CONFIG.ollamaUrl, {
-        model: CONFIG.model,
-        prompt: finalSummaryPrompt,
-        stream: false,
-        options: CONFIG.modelOptions
-      }, {
-        timeout: CONFIG.timeout,
-        headers: {
-          'Content-Type': 'application/json'
-        }
-      });
-
-      if (response.data && response.data.response) {
-        let finalSummary = response.data.response.trim();
-        finalSummary = this.cleanSummaryFormat(finalSummary);
-        return finalSummary;
-      } else {
-        throw new Error('Invalid response from Ollama API');
-      }
+      return await chunkDocument(pages, options);
     } catch (error) {
-      if (error.code === 'ECONNREFUSED') {
-        throw new Error('Ollama is not running. Please start Ollama first.');
-      }
-      if (error.code === 'ETIMEDOUT' || error.message.includes('timeout')) {
-        throw new Error('Request timed out. The document might be too large or Ollama is slow.');
-      }
-      throw new Error(`API Error: ${error.message}`);
+      if (options.strategy !== 'semantic') throw error;
+      const reason = (error.response && error.response.data && error.response.data.error) || error.message;
+      this.log(`⚠️  Semantic chunking failed for ${filename} (${reason}) - using structure-based chunking`);
+      // A missing embedding model won't appear mid-run, so stop trying
+      if (error.response && error.response.status === 404) this.semanticUnavailable = true;
+      return await chunkDocument(pages, { ...options, strategy: 'structure' });
     }
+  }
+
+  // Merges chunk summaries into the final summary. When they don't fit in one request, consecutive groups
+  // are condensed first, for as many rounds as needed (hierarchical map-reduce).
+  async combineSummaries(summaries) {
+    const { charsPerToken, maxChunkSummaryLength } = CONFIG.chunking;
+    const finalBudget = this.textBudget(CONFIG.prompts.finalSummary, CONFIG.maxSummaryLength);
+    const groupBudget = this.textBudget(CONFIG.prompts.finalSummary, maxChunkSummaryLength);
+
+    for (let round = 1; summaries.length > 1 && estimateTokens(summaries.join('\n\n'), charsPerToken) > finalBudget; round++) {
+      const groups = groupByTokens(summaries, groupBudget, charsPerToken);
+      this.log(`🔄 Condensing ${summaries.length} summaries into ${groups.length} (round ${round})...`);
+      const condensed = [];
+      for (const group of groups) {
+        condensed.push(group.length === 1 ? group[0] :
+          await this.callOllama(this.buildPrompt(CONFIG.prompts.finalSummary, maxChunkSummaryLength, group.join('\n\n'))));
+      }
+      summaries = condensed;
+    }
+
+    this.log(`🔄 Generating final summary from ${summaries.length} summaries...`);
+    const finalSummary = await this.callOllama(this.buildPrompt(CONFIG.prompts.finalSummary, CONFIG.maxSummaryLength, summaries.join('\n\n')));
+    return this.cleanSummaryFormat(finalSummary);
   }
 
   async processFile(filename) {
@@ -247,18 +292,19 @@ class BatchSummarizer {
     try {
       // Extract text from document
       this.log(`Extracting text from ${filename}...`);
-      const text = await this.extractTextFromDocument(filePath);
-      
-      if (!text) {
+      const pages = await this.extractPagesFromDocument(filePath);
+
+      if (!pages || !pages.some(page => page.trim())) {
         this.log(`Failed to extract text from ${filename}`);
         return;
       }
 
-      this.log(`Text extracted (${text.length} characters)`);
+      const textLength = pages.join('\n\n').length;
+      this.log(`Text extracted (${textLength} characters${pages.length > 1 ? `, ${pages.length} pages` : ''})`);
 
       // Generate summary (with chunking if needed)
       this.log(`Generating summary for ${filename}...`);
-      const summary = await this.generateChunkedSummary(text, filename);
+      const summary = await this.generateChunkedSummary(pages, filename);
 
       if (summary.length > CONFIG.maxSummaryLength) {
         this.log(`Summary for ${filename} exceeds ${CONFIG.maxSummaryLength} characters (${summary.length})`);
@@ -304,6 +350,8 @@ class BatchSummarizer {
     this.log(`⚡ Concurrency: ${CONFIG.maxConcurrency}`);
     this.log(`⏱️  Timeout: ${CONFIG.timeout / 1000}s per request`);
     this.log(`📏 Max summary length: ${CONFIG.maxSummaryLength} characters`);
+    this.log(`🧠 Context window: ${CONFIG.contextWindow} tokens`);
+    this.log(`✂️  Chunking: ${CONFIG.chunking.enabled ? `${CONFIG.chunking.strategy} strategy, up to ${this.chunkBudget()} tokens per chunk` : 'disabled'}`);
     this.log(`📄 Supported formats: PDF, TXT`);
     this.log(`⏰ Started processing at: ${new Date(this.startTime).toLocaleString()}`);
 

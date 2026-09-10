@@ -7,18 +7,32 @@ module.exports = {
   // Ollama settings
   ollamaUrl: 'http://127.0.0.1:11434/api/generate',
   model: 'llama3.2', // Change this to your preferred model (e.g., 'mistral', 'codellama', etc.)
-  
+  contextWindow: 8192, // Tokens per request, sent to Ollama as num_ctx. Without it Ollama uses its server default (often 4096) and silently cuts longer prompts
+
   // Processing settings
   maxSummaryLength: 2000, // Maximum characters for each summary
   maxConcurrency: 1, // Number of documents to process in parallel (start with 1)
-  timeout: 300000, // 5 minutes timeout per request (in milliseconds)
-  
+  timeout: 600000, // 10 minutes timeout per request (in milliseconds) - a full context window can take minutes on CPU
+
   // Chunking settings
   chunking: {
-    enabled: true, // Enable automatic chunking for large documents
-    maxTokensPerChunk: 100000, // Maximum tokens per chunk (llama3.2 has 131k context window)
-    chunkSizeThreshold: 400000, // Characters threshold to trigger chunking (~100k tokens)
+    enabled: true, // Split documents that don't fit in the context window
+    strategy: 'structure', // 'structure': cut at headings, pages and paragraphs | 'semantic': also detect topic shifts with an embedding model | 'fixed': plain size-based cuts
+    maxTokensPerChunk: 4000, // Target chunk size - small local models summarize focused chunks better than very long ones
+    minChunkFill: 0.5, // A chunk may end early (down to this fraction of maxTokensPerChunk) to land on a better boundary
+    overlap: 0.1, // Fraction of each chunk repeated at the start of the next one, so context carries across cuts
+    charsPerToken: 3.5, // Used to estimate token counts - lower it for dense text (numbers, tables, code, non-English)
     maxChunkSummaryLength: 1000, // Maximum length for individual chunk summaries
+    // Lines matching these patterns are always treated as section headings (on top of layout-based detection)
+    headingPatterns: [
+      /^#{1,6}\s+\S/, // Markdown headings
+      /^(chapter|section|part|appendix)\s+[\dIVXLC]+\b/i, // "Chapter 3", "Part IV"
+      /^\d+(\.\d+)*\.?\s+\p{Lu}[^.!?]*$/u, // Numbered headings like "2.1 Results"
+    ],
+    semantic: {
+      embeddingModel: 'nomic-embed-text', // Install it first: ollama pull nomic-embed-text
+      windowSize: 3, // Sentences compared on each side of a candidate boundary
+    },
   },
   
   // Model parameters (optional - these are good defaults)
